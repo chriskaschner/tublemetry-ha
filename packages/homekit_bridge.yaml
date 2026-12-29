@@ -1,12 +1,20 @@
 # HomeKit Bridge -- Siri access for everyone in the Apple Home
 #
 # Runs inside Home Assistant. Exposes a few scripts to Apple Home as switches,
+# plus the hot tub's Away state, heating/coasting mode and water temperature,
 # so anyone in the shared Home can use Siri without the Companion app, an HA
 # login, or their own copy of the iOS Shortcuts (decided 2026-12-20).
 #
 # How a script switch behaves (HA 2026.12.2, homekit/type_switches.py): "on"
 # runs the script, the switch resets itself 10 s later, and "off" is ignored, so
-# HomeKit can never stop a script halfway.
+# HomeKit can never stop a script halfway. It also means a script tile always
+# reads Off, so it can never show a status.
+#
+# Real status (2026-12-29): switch.hot_tub_away and sensor.hot_tub_temperature
+# below. The switch replaced the separate "Hot Tub Away" / "Hot Tub Away End"
+# script tiles. It shows input_boolean.hot_tub_away_hold and flips it only
+# through the hold scripts (hot_tub_hold.yaml), which carry the safety checks.
+# Do not expose the input_boolean itself: flipping it directly skips them.
 #
 # The filter lists entities one by one on purpose. Without a filter the bridge
 # exposes nearly everything, and everyone in the Home could control it.
@@ -30,8 +38,9 @@ homekit:
       - script.hot_tub_set_hot
       - script.hot_tub_set_cold
       - script.hot_tub_resume_schedule
-      - script.hot_tub_hold_on
-      - script.hot_tub_hold_off
+      - switch.hot_tub_away
+      - switch.hot_tub_heating
+      - sensor.hot_tub_temperature
   entity_config:
     script.vacuum_park:
       name: Vacuum Park
@@ -43,7 +52,70 @@ homekit:
       name: Hot Tub Cold
     script.hot_tub_resume_schedule:
       name: Hot Tub Schedule
-    script.hot_tub_hold_on:
+    switch.hot_tub_away:
       name: Hot Tub Away
-    script.hot_tub_hold_off:
-      name: Hot Tub Away End
+    switch.hot_tub_heating:
+      name: Hot Tub Heating
+    sensor.hot_tub_temperature:
+      name: Hot Tub Temperature
+
+template:
+  - switch:
+      - name: "Hot Tub Away"
+        unique_id: hot_tub_away
+        icon: mdi:airplane-clock
+        state: "{{ is_state('input_boolean.hot_tub_away_hold', 'on') }}"
+        availability: "{{ has_value('input_boolean.hot_tub_away_hold') }}"
+        # script.turn_on returns at once. Calling the script by name would keep
+        # this action running until the panel confirms (up to 2 min), and a
+        # second flip in that time could be dropped.
+        turn_on:
+          - action: script.turn_on
+            target:
+              entity_id: script.hot_tub_hold_on
+        turn_off:
+          - action: script.turn_on
+            target:
+              entity_id: script.hot_tub_hold_off
+
+      # On = set hot, off = coasting. Follows sensor.hot_tub_mode (the set mode,
+      # same as the nightlight), not the heater relay, which cycles in both.
+      # A switch because HomeKit has no text status, and a read-only sensor
+      # would read "Occupancy Detected". Flipping it is the same as the Hot and
+      # Cold script tiles, including their safety checks.
+      - name: "Hot Tub Heating"
+        unique_id: hot_tub_heating
+        icon: mdi:fire
+        state: "{{ is_state('sensor.hot_tub_mode', 'heat') }}"
+        availability: "{{ states('sensor.hot_tub_mode') in ['heat', 'cold'] }}"
+        # A refused flip (thermal runaway) changes no state, so the Home app
+        # would keep showing what was tapped. This attribute changes when the
+        # script ENDS, which makes the bridge send the real state again. Not at
+        # the start: the mode takes ~10 s to follow, so the tile would flicker.
+        attributes:
+          last_request: >-
+            {{ states.script.hot_tub_apply_setpoint.last_changed | string
+               if is_state('script.hot_tub_apply_setpoint', 'off')
+               else this.attributes.get('last_request') }}
+        turn_on:
+          - action: script.turn_on
+            target:
+              entity_id: script.hot_tub_set_hot
+        turn_off:
+          - action: script.turn_on
+            target:
+              entity_id: script.hot_tub_set_cold
+
+  # HomeKit only accepts a sensor with a temperature device class or unit, and
+  # the firmware sensor has neither. This one goes unavailable (No Response in
+  # the Home app) when the tub is offline, while sensor.hot_tub_water_temperature
+  # holds its last reading. The range guard drops boot glitches.
+  - sensor:
+      - name: "Hot Tub Temperature"
+        unique_id: hot_tub_temperature
+        unit_of_measurement: "°F"
+        device_class: temperature
+        state_class: measurement
+        icon: mdi:pool-thermometer
+        state: "{{ states('sensor.tublemetry_hot_tub_temperature') }}"
+        availability: "{{ 40 <= states('sensor.tublemetry_hot_tub_temperature') | float(0) <= 115 }}"
